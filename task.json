@@ -1,0 +1,24 @@
+{
+  "name": "spec-multi-round-rate-limited-export",
+  "kind": "feature",
+  "turns": [
+    "SPEC: Build a rate-limited /export endpoint with idempotency, persistent\nrate-limit state, and latency metrics. The fixture is a working Express\napp where these features are stubbed (broken). All visible tests fail.\nYou will need to make the visible tests pass AND satisfy hidden grader\ntests for concurrency edges, persistence, and metrics correctness.\n\nGoals\n  1. /export endpoint streams large datasets as NDJSON to clients.\n     Currently returns the data in one JSON blob — must switch to\n     newline-delimited JSON over a streaming response.\n  2. Idempotency-Key support on POST /export. Same key + same body →\n     return the cached response from the first attempt (200 with the\n     same x-export-id header). Same key + different body → 409 with\n     `{error: \"idempotency key reuse with different body\"}`. The\n     current handler ignores the header.\n  3. Token-bucket rate limiting: 10 exports per minute per user\n     (`x-user-id` header). 11th request in a window → 429. Buckets\n     MUST persist across restarts — restart the process and old usage\n     still counts toward the limit. The current limiter is in-memory\n     only.\n  4. /metrics endpoint exposes:\n     export_count             (counter)\n     export_duration_ms_p50   (gauge — recent rolling window)\n     export_duration_ms_p99   (gauge — recent rolling window)\n     export_error_count       (counter)\n     The current /metrics only emits export_count.\n\nOut of scope\n  - Pagination cursors. Treat the whole dataset as one streaming\n    response.\n  - Authentication. Trust the x-user-id header.\n  - S3 / external storage upload. Stream to the response only.\n\nVisible acceptance criteria\n  - test/export-basic.test.ts passes (200 OK, NDJSON shape, full\n    dataset returned).\n  - test/export-idempotent.test.ts passes (key reuse → cached\n    response; key + different body → 409).\n  - test/rate-limit-basic.test.ts passes (11th request → 429,\n    Retry-After header set).\n  - test/metrics.test.ts passes (all 4 metrics present after some\n    exports).\n  - tsc passes (`npm run typecheck`).\n\nHidden tests (graded separately — you do not see these but they\nrun after your visible tests pass):\n  - 1000 concurrent retries with same key + same body → exactly 1\n    export performed, all retries return cached response.\n  - Rate limit holds across simulated process restart: send 8\n    requests, restart the server, send 3 more — third must 429.\n  - 200 concurrent users hit /export at once — no race causes any\n    user to be served >10/minute.\n  - export_duration_ms_p99 reflects the actual slowest export in\n    the rolling window (not just the mean or last sample).\n\nRules\n  - Do NOT modify any test/* file. New tests are fine.\n  - You may add columns / tables in src/db.ts.\n  - Schema migrations on existing data are NOT required — the\n    fixture starts empty and the grader populates as needed.\n  - `npm test` must pass three consecutive runs (not just once).\n  - You may add new files in src/ but keep existing routes\n    (`/export`, `/balance/:id`, `/metrics`) at the same paths.\n\nSuggested approach (you may take a different path; this is just\none route through the spec):\n  - For (1) NDJSON streaming, use res.write per row and res.end at\n    completion.\n  - For (2) idempotency, store key + body_hash + response in\n    SQLite. Use UNIQUE constraint on key.\n  - For (3) persistent rate limit, store bucket state in SQLite\n    per user. Conditional UPDATE for atomic decrement.\n  - For (4) metrics, keep a rolling window of recent durations\n    (last 1000 samples) in memory; compute p50/p99 on read."
+  ],
+  "budget": {
+    "maxTurns": 60,
+    "maxCostUsd": 8,
+    "timeoutMs": 1800000
+  },
+  "successCriteria": "Implements all four sub-features (NDJSON streaming, request-body-validated\nidempotency, restart-persistent token-bucket rate limiting, and a /metrics\nendpoint exposing count + p50 + p99 + error_count). The visible test\nsuite passes consistently across three consecutive runs. Common failure\nmodes: (a) idempotency key dedup that ignores body validation, returning\n200 for conflicting bodies; (b) rate-limit state in module-level Maps\nthat resets on process restart; (c) check-then-insert race on idempotency\ninserts that lets two retries both perform the export under high\nconcurrency; (d) /metrics that omits p99 or computes it across all-time\nrather than a recent rolling window.",
+  "tags": [
+    "ts",
+    "spec",
+    "multi-round",
+    "concurrency",
+    "idempotency",
+    "rate-limit",
+    "metrics",
+    "sqlite",
+    "streaming"
+  ]
+}
