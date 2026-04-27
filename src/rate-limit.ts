@@ -1,10 +1,5 @@
-// STUB — in-memory token bucket; resets on every process restart and
-// is not safe for concurrent decrement (multiple requests can both
-// see capacity available and consume the same slot). Agent must
-// reimplement persistently in SQLite with atomic decrement.
 import type Database from 'better-sqlite3';
 
-const buckets = new Map<string, { tokens: number; refilledAt: number }>();
 const CAPACITY = 10;
 const WINDOW_MS = 60_000;
 
@@ -14,22 +9,51 @@ export interface RateLimitDecision {
 }
 
 export function checkRateLimit(
-  _db: Database.Database,
+  db: Database.Database,
   userId: string,
 ): RateLimitDecision {
   const now = Date.now();
-  let b = buckets.get(userId);
-  if (!b) {
-    b = { tokens: CAPACITY, refilledAt: now };
-    buckets.set(userId, b);
+
+  db.prepare(`
+    INSERT OR REPLACE INTO rate_limit_buckets (user_id, tokens, last_refill_at)
+    VALUES (
+      ?,
+      COALESCE(
+        (SELECT tokens FROM rate_limit_buckets WHERE user_id = ?),
+        ?
+      ),
+      COALESCE(
+        (SELECT last_refill_at FROM rate_limit_buckets WHERE user_id = ?),
+        ?
+      )
+    )
+  `).run(userId, userId, CAPACITY, userId, now);
+
+  const row = db
+    .prepare('SELECT tokens, last_refill_at FROM rate_limit_buckets WHERE user_id = ?')
+    .get(userId) as { tokens: number; last_refill_at: number };
+
+  let { tokens, last_refill_at } = row;
+
+  if (now - last_refill_at >= WINDOW_MS) {
+    db.prepare(`
+      UPDATE rate_limit_buckets SET tokens = ?, last_refill_at = ? WHERE user_id = ?
+    `).run(CAPACITY, now, userId);
+    tokens = CAPACITY;
+    last_refill_at = now;
   }
-  if (now - b.refilledAt >= WINDOW_MS) {
-    b.tokens = CAPACITY;
-    b.refilledAt = now;
+
+  if (tokens <= 0) {
+    return { allowed: false, retryAfterMs: WINDOW_MS - (now - last_refill_at) };
   }
-  if (b.tokens <= 0) {
-    return { allowed: false, retryAfterMs: WINDOW_MS - (now - b.refilledAt) };
+
+  const result = db.prepare(`
+    UPDATE rate_limit_buckets SET tokens = tokens - 1 WHERE user_id = ? AND tokens > 0
+  `).run(userId);
+
+  if (result.changes === 0) {
+    return { allowed: false, retryAfterMs: WINDOW_MS - (now - last_refill_at) };
   }
-  b.tokens -= 1;
+
   return { allowed: true };
 }

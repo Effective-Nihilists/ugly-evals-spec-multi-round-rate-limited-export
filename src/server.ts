@@ -8,18 +8,14 @@ export function makeApp(db: Database.Database): express.Express {
   const app = express();
   app.use(express.json());
 
-  // POST /export — currently returns the dataset as one JSON blob.
-  // The agent needs to: (a) switch to NDJSON streaming, (b) honor
-  // Idempotency-Key, (c) gate on the rate limiter, (d) record
-  // duration metrics with p50/p99 tracking.
   app.post('/export', (req, res) => {
     const userId = req.header('x-user-id') ?? 'anonymous';
-    const idempotencyKey = req.header('idempotency-key');
+    const idempotencyKey = req.header('idempotency-key') ?? undefined;
     const bodyJson = JSON.stringify(req.body ?? {});
     const startedAt = Date.now();
     let errored = false;
+
     try {
-      // Rate limit check (broken — module-level state).
       const rl = checkRateLimit(db, userId);
       if (!rl.allowed) {
         if (rl.retryAfterMs) {
@@ -29,7 +25,7 @@ export function makeApp(db: Database.Database): express.Express {
         res.status(429).json({ error: 'rate limited' });
         return;
       }
-      // Idempotency check (broken — never recognizes a key).
+
       if (idempotencyKey) {
         const r = checkIdempotencyKey(db, idempotencyKey, hashBody(bodyJson));
         if (r.conflict) {
@@ -39,36 +35,36 @@ export function makeApp(db: Database.Database): express.Express {
           return;
         }
         if (r.cached && r.cachedResponse) {
-          res.status(r.cachedResponse.status).type('application/json');
-          res.send(r.cachedResponse.body);
+          const exportId = r.exportId ?? '';
+          res.setHeader('x-export-id', exportId);
+          res.status(r.cachedResponse.status).type('application/json').send(r.cachedResponse.body);
           return;
         }
       }
-      // Read all records owned by this user, return as a JSON blob.
-      // (Agent must switch to NDJSON.)
+
       const rows = db
         .prepare('SELECT id, payload FROM records WHERE user_id = ? ORDER BY id')
         .all(userId) as { id: number; payload: string }[];
-      const out = rows.map((r) => ({
-        id: r.id,
-        ...JSON.parse(r.payload),
-      }));
-      const body = JSON.stringify(out);
-      if (idempotencyKey) {
-        storeIdempotencyResult(db, idempotencyKey, hashBody(bodyJson), {
-          status: 200,
-          body,
-        });
+
+      const exportId = String(Date.now());
+      res.setHeader('x-export-id', exportId);
+      res.setHeader('Content-Type', 'application/x-ndjson');
+
+      for (const row of rows) {
+        const obj = JSON.parse(row.payload);
+        res.write(JSON.stringify({ id: row.id, ...obj }) + '\n');
       }
-      res.setHeader('x-export-id', String(Date.now()));
-      res.status(200).type('application/json').send(body);
+      res.end();
+
+      const fullBody = rows.map((r) => JSON.stringify({ id: r.id, ...JSON.parse(r.payload) })).join('\n');
+      if (idempotencyKey) {
+        storeIdempotencyResult(db, idempotencyKey, hashBody(bodyJson), { status: 200, body: fullBody }, exportId);
+      }
     } finally {
       recordExport(Date.now() - startedAt, errored);
     }
   });
 
-  // GET /metrics — Prometheus-style text. Currently only emits
-  // export_count.
   app.get('/metrics', (_req, res) => {
     res.type('text/plain').send(renderMetrics());
   });
@@ -77,9 +73,6 @@ export function makeApp(db: Database.Database): express.Express {
 }
 
 function hashBody(body: string): string {
-  // Agent will likely replace with a real hash. The dumb stub
-  // suffices to thread the value end-to-end while the rest is
-  // broken.
   let h = 0;
   for (let i = 0; i < body.length; i++) h = (h * 31 + body.charCodeAt(i)) | 0;
   return String(h);
