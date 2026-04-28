@@ -8,10 +8,6 @@ export function makeApp(db: Database.Database): express.Express {
   const app = express();
   app.use(express.json());
 
-  // POST /export — currently returns the dataset as one JSON blob.
-  // The agent needs to: (a) switch to NDJSON streaming, (b) honor
-  // Idempotency-Key, (c) gate on the rate limiter, (d) record
-  // duration metrics with p50/p99 tracking.
   app.post('/export', (req, res) => {
     const userId = req.header('x-user-id') ?? 'anonymous';
     const idempotencyKey = req.header('idempotency-key');
@@ -19,7 +15,22 @@ export function makeApp(db: Database.Database): express.Express {
     const startedAt = Date.now();
     let errored = false;
     try {
-      // Rate limit check (broken — module-level state).
+      // Idempotency check FIRST — cached hits skip rate-limit consumption.
+      if (idempotencyKey) {
+        const r = checkIdempotencyKey(db, idempotencyKey, hashBody(bodyJson));
+        if (r.conflict) {
+          res.status(409).json({ error: 'idempotency key reuse with different body' });
+          return;
+        }
+        if (r.cached && r.cachedResponse) {
+          res.setHeader('x-export-id', r.cachedResponse.exportId);
+          res.status(r.cachedResponse.status).type('application/x-ndjson');
+          res.send(r.cachedResponse.body);
+          return;
+        }
+      }
+
+      // Rate limit check (persistent, SQLite-backed).
       const rl = checkRateLimit(db, userId);
       if (!rl.allowed) {
         if (rl.retryAfterMs) {
@@ -29,46 +40,40 @@ export function makeApp(db: Database.Database): express.Express {
         res.status(429).json({ error: 'rate limited' });
         return;
       }
-      // Idempotency check (broken — never recognizes a key).
-      if (idempotencyKey) {
-        const r = checkIdempotencyKey(db, idempotencyKey, hashBody(bodyJson));
-        if (r.conflict) {
-          res
-            .status(409)
-            .json({ error: 'idempotency key reuse with different body' });
-          return;
-        }
-        if (r.cached && r.cachedResponse) {
-          res.status(r.cachedResponse.status).type('application/json');
-          res.send(r.cachedResponse.body);
-          return;
-        }
-      }
-      // Read all records owned by this user, return as a JSON blob.
-      // (Agent must switch to NDJSON.)
+
+      // Read all records owned by this user.
       const rows = db
         .prepare('SELECT id, payload FROM records WHERE user_id = ? ORDER BY id')
         .all(userId) as { id: number; payload: string }[];
-      const out = rows.map((r) => ({
-        id: r.id,
-        ...JSON.parse(r.payload),
-      }));
-      const body = JSON.stringify(out);
+
+      const exportId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+      // Build NDJSON lines.
+      const lines = rows.map((r) =>
+        JSON.stringify({ id: r.id, ...JSON.parse(r.payload) }),
+      );
+      const ndjson = lines.map((l) => l + '\n').join('');
+
+      // Persist for idempotency before writing to the response.
       if (idempotencyKey) {
         storeIdempotencyResult(db, idempotencyKey, hashBody(bodyJson), {
           status: 200,
-          body,
+          body: ndjson,
+          exportId,
         });
       }
-      res.setHeader('x-export-id', String(Date.now()));
-      res.status(200).type('application/json').send(body);
+
+      res.setHeader('x-export-id', exportId);
+      res.status(200).type('application/x-ndjson');
+      for (const line of lines) {
+        res.write(line + '\n');
+      }
+      res.end();
     } finally {
       recordExport(Date.now() - startedAt, errored);
     }
   });
 
-  // GET /metrics — Prometheus-style text. Currently only emits
-  // export_count.
   app.get('/metrics', (_req, res) => {
     res.type('text/plain').send(renderMetrics());
   });
@@ -77,9 +82,6 @@ export function makeApp(db: Database.Database): express.Express {
 }
 
 function hashBody(body: string): string {
-  // Agent will likely replace with a real hash. The dumb stub
-  // suffices to thread the value end-to-end while the rest is
-  // broken.
   let h = 0;
   for (let i = 0; i < body.length; i++) h = (h * 31 + body.charCodeAt(i)) | 0;
   return String(h);
