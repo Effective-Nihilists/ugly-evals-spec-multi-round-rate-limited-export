@@ -1,10 +1,5 @@
-// STUB — in-memory token bucket; resets on every process restart and
-// is not safe for concurrent decrement (multiple requests can both
-// see capacity available and consume the same slot). Agent must
-// reimplement persistently in SQLite with atomic decrement.
 import type Database from 'better-sqlite3';
 
-const buckets = new Map<string, { tokens: number; refilledAt: number }>();
 const CAPACITY = 10;
 const WINDOW_MS = 60_000;
 
@@ -14,22 +9,36 @@ export interface RateLimitDecision {
 }
 
 export function checkRateLimit(
-  _db: Database.Database,
+  db: Database.Database,
   userId: string,
 ): RateLimitDecision {
   const now = Date.now();
-  let b = buckets.get(userId);
-  if (!b) {
-    b = { tokens: CAPACITY, refilledAt: now };
-    buckets.set(userId, b);
-  }
-  if (now - b.refilledAt >= WINDOW_MS) {
-    b.tokens = CAPACITY;
-    b.refilledAt = now;
-  }
-  if (b.tokens <= 0) {
-    return { allowed: false, retryAfterMs: WINDOW_MS - (now - b.refilledAt) };
-  }
-  b.tokens -= 1;
-  return { allowed: true };
+  // better-sqlite3 calls are synchronous, so all in-process callers
+  // are serialized through the JS event loop — no atomic-decrement
+  // races between concurrent requests.
+  const tx = db.transaction((): RateLimitDecision => {
+    const row = db
+      .prepare(
+        'SELECT count, window_start FROM rate_limit_state WHERE user_id = ?',
+      )
+      .get(userId) as { count: number; window_start: number } | undefined;
+    let count = row?.count ?? 0;
+    let windowStart = row?.window_start ?? now;
+    if (!row || now - windowStart >= WINDOW_MS) {
+      count = 0;
+      windowStart = now;
+    }
+    if (count >= CAPACITY) {
+      const retry = WINDOW_MS - (now - windowStart);
+      return { allowed: false, retryAfterMs: retry > 0 ? retry : 1 };
+    }
+    count += 1;
+    db.prepare(
+      `INSERT INTO rate_limit_state (user_id, count, window_start)
+       VALUES (?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET count = excluded.count, window_start = excluded.window_start`,
+    ).run(userId, count, windowStart);
+    return { allowed: true };
+  });
+  return tx();
 }
