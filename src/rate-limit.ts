@@ -1,10 +1,5 @@
-// STUB — in-memory token bucket; resets on every process restart and
-// is not safe for concurrent decrement (multiple requests can both
-// see capacity available and consume the same slot). Agent must
-// reimplement persistently in SQLite with atomic decrement.
 import type Database from 'better-sqlite3';
 
-const buckets = new Map<string, { tokens: number; refilledAt: number }>();
 const CAPACITY = 10;
 const WINDOW_MS = 60_000;
 
@@ -14,22 +9,48 @@ export interface RateLimitDecision {
 }
 
 export function checkRateLimit(
-  _db: Database.Database,
+  db: Database.Database,
   userId: string,
 ): RateLimitDecision {
   const now = Date.now();
-  let b = buckets.get(userId);
-  if (!b) {
-    b = { tokens: CAPACITY, refilledAt: now };
-    buckets.set(userId, b);
+
+  const row = db
+    .prepare('SELECT tokens, refilled_at FROM rate_limit_state WHERE user_id = ?')
+    .get(userId) as { tokens: number; refilled_at: number } | undefined;
+
+  let tokens: number;
+  let refilledAt: number;
+
+  if (!row) {
+    tokens = CAPACITY;
+    refilledAt = now;
+    db.prepare(
+      'INSERT INTO rate_limit_state (user_id, tokens, refilled_at) VALUES (?, ?, ?)',
+    ).run(userId, tokens, refilledAt);
+  } else {
+    tokens = row.tokens;
+    refilledAt = row.refilled_at;
   }
-  if (now - b.refilledAt >= WINDOW_MS) {
-    b.tokens = CAPACITY;
-    b.refilledAt = now;
+
+  if (now - refilledAt >= WINDOW_MS) {
+    tokens = CAPACITY;
+    refilledAt = now;
   }
-  if (b.tokens <= 0) {
-    return { allowed: false, retryAfterMs: WINDOW_MS - (now - b.refilledAt) };
+
+  if (tokens <= 0) {
+    db.prepare(
+      'UPDATE rate_limit_state SET tokens = ?, refilled_at = ? WHERE user_id = ?',
+    ).run(tokens, refilledAt, userId);
+    return { allowed: false, retryAfterMs: WINDOW_MS - (now - refilledAt) };
   }
-  b.tokens -= 1;
+
+  const updated = db.prepare(
+    'UPDATE rate_limit_state SET tokens = tokens - 1, refilled_at = ? WHERE user_id = ? AND tokens > 0',
+  ).run(refilledAt, userId);
+
+  if (updated.changes === 0) {
+    return { allowed: false, retryAfterMs: WINDOW_MS - (now - refilledAt) };
+  }
+
   return { allowed: true };
 }

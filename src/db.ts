@@ -14,6 +14,21 @@ export function makeDb(dbPath: string): Database.Database {
       user_id TEXT NOT NULL,
       payload TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+      key TEXT PRIMARY KEY,
+      body_hash TEXT NOT NULL,
+      response_status INTEGER NOT NULL,
+      response_body TEXT NOT NULL,
+      export_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS rate_limit_state (
+      user_id TEXT PRIMARY KEY,
+      tokens INTEGER NOT NULL,
+      refilled_at INTEGER NOT NULL
+    );
   `);
   return db;
 }
