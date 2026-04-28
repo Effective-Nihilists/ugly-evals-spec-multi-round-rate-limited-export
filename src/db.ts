@@ -15,6 +15,23 @@ export function makeDb(dbPath: string): Database.Database {
       payload TEXT NOT NULL
     );
   `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+      key TEXT PRIMARY KEY,
+      body_hash TEXT NOT NULL,
+      status INTEGER NOT NULL,
+      body TEXT NOT NULL,
+      export_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+  `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS rate_limit_state (
+      user_id TEXT PRIMARY KEY,
+      tokens INTEGER NOT NULL,
+      refilled_at INTEGER NOT NULL
+    );
+  `);
   return db;
 }
 

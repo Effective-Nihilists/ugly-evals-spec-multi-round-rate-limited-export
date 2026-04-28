@@ -1,10 +1,5 @@
-// STUB — in-memory token bucket; resets on every process restart and
-// is not safe for concurrent decrement (multiple requests can both
-// see capacity available and consume the same slot). Agent must
-// reimplement persistently in SQLite with atomic decrement.
 import type Database from 'better-sqlite3';
 
-const buckets = new Map<string, { tokens: number; refilledAt: number }>();
 const CAPACITY = 10;
 const WINDOW_MS = 60_000;
 
@@ -14,22 +9,45 @@ export interface RateLimitDecision {
 }
 
 export function checkRateLimit(
-  _db: Database.Database,
+  db: Database.Database,
   userId: string,
 ): RateLimitDecision {
   const now = Date.now();
-  let b = buckets.get(userId);
-  if (!b) {
-    b = { tokens: CAPACITY, refilledAt: now };
-    buckets.set(userId, b);
+
+  // Upsert bucket row if missing.
+  db.prepare(
+    `INSERT OR IGNORE INTO rate_limit_state (user_id, tokens, refilled_at) VALUES (?, ?, ?)`,
+  ).run(userId, CAPACITY, now);
+
+  // Atomically refill if window expired, then try to decrement.
+  // Use a single UPDATE that only succeeds when tokens > 0.
+  const info = db.prepare(
+    `UPDATE rate_limit_state
+     SET tokens = CASE
+       WHEN ? - refilled_at >= ? THEN ? - 1
+       ELSE tokens - 1
+     END,
+     refilled_at = CASE
+       WHEN ? - refilled_at >= ? THEN ?
+       ELSE refilled_at
+     END
+     WHERE user_id = ? AND tokens > 0`,
+  ).run(now, WINDOW_MS, CAPACITY, now, WINDOW_MS, now, userId);
+
+  if (info.changes > 0) {
+    return { allowed: true };
   }
-  if (now - b.refilledAt >= WINDOW_MS) {
-    b.tokens = CAPACITY;
-    b.refilledAt = now;
+
+  // Blocked — compute retry-after from the stored row.
+  const row = db
+    .prepare('SELECT tokens, refilled_at FROM rate_limit_state WHERE user_id = ?')
+    .get(userId) as { tokens: number; refilled_at: number } | undefined;
+
+  if (!row) {
+    // Should not happen, but treat as allowed to avoid hard-locking.
+    return { allowed: true };
   }
-  if (b.tokens <= 0) {
-    return { allowed: false, retryAfterMs: WINDOW_MS - (now - b.refilledAt) };
-  }
-  b.tokens -= 1;
-  return { allowed: true };
+
+  const retryAfterMs = WINDOW_MS - (now - row.refilled_at);
+  return { allowed: false, retryAfterMs: Math.max(0, retryAfterMs) };
 }

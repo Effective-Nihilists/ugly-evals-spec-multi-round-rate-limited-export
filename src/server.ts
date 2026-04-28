@@ -19,7 +19,7 @@ export function makeApp(db: Database.Database): express.Express {
     const startedAt = Date.now();
     let errored = false;
     try {
-      // Rate limit check (broken — module-level state).
+      // Rate limit check
       const rl = checkRateLimit(db, userId);
       if (!rl.allowed) {
         if (rl.retryAfterMs) {
@@ -29,39 +29,45 @@ export function makeApp(db: Database.Database): express.Express {
         res.status(429).json({ error: 'rate limited' });
         return;
       }
-      // Idempotency check (broken — never recognizes a key).
+      // Idempotency check
       if (idempotencyKey) {
         const r = checkIdempotencyKey(db, idempotencyKey, hashBody(bodyJson));
         if (r.conflict) {
+          errored = true;
           res
             .status(409)
             .json({ error: 'idempotency key reuse with different body' });
           return;
         }
         if (r.cached && r.cachedResponse) {
-          res.status(r.cachedResponse.status).type('application/json');
+          res.setHeader('x-export-id', r.cachedResponse.exportId);
+          res.status(r.cachedResponse.status).type('application/x-ndjson');
           res.send(r.cachedResponse.body);
           return;
         }
       }
-      // Read all records owned by this user, return as a JSON blob.
-      // (Agent must switch to NDJSON.)
+      // Read all records owned by this user, stream as NDJSON.
       const rows = db
         .prepare('SELECT id, payload FROM records WHERE user_id = ? ORDER BY id')
         .all(userId) as { id: number; payload: string }[];
-      const out = rows.map((r) => ({
-        id: r.id,
-        ...JSON.parse(r.payload),
-      }));
-      const body = JSON.stringify(out);
+      const exportId = String(Date.now());
+      res.setHeader('x-export-id', exportId);
+      res.status(200).type('application/x-ndjson');
+      for (let i = 0; i < rows.length; i++) {
+        const obj = { id: rows[i].id, ...JSON.parse(rows[i].payload) };
+        res.write(JSON.stringify(obj));
+        if (i < rows.length - 1) {
+          res.write('\n');
+        }
+      }
+      res.end();
       if (idempotencyKey) {
         storeIdempotencyResult(db, idempotencyKey, hashBody(bodyJson), {
           status: 200,
-          body,
+          body: res.writableEnded ? rows.map((r) => JSON.stringify({ id: r.id, ...JSON.parse(r.payload) })).join('\n') : '',
+          exportId,
         });
       }
-      res.setHeader('x-export-id', String(Date.now()));
-      res.status(200).type('application/json').send(body);
     } finally {
       recordExport(Date.now() - startedAt, errored);
     }
